@@ -138,20 +138,45 @@ Each plugin adds keys such as `spend_usd_30d`.
 - Effort: none up front, growing with every source.
 - Reversibility: high per plugin, but every view built on it must be rewritten.
 
-### Option B: A reserved, versioned `spend` property on node and relation claims
+### Option B: A typed `spend` field on node and relation claims
 
-Plugins put a JSON list of spend records in a documented format into the reserved property `spend`. The catalog validates it when present. Contract and store stay unchanged.
+`NodeClaim` and `RelationClaim` gain a field `repeated SpendClaim spend`. Plugins report spend there and not in `properties`. The catalog stores it with the claim and returns it with the node or relation. No new table and no new write endpoint.
 
-- Pros: no change to the proto, the database schema or the existing API routes; one format for every source; required basis, currency and window make the adding rules enforceable; additive; follows the tech radar plugin, which already stores JSON lists in string properties.
-- Cons: weakly typed inside a string; aggregation happens in catalog code or the UI and not in SQL over typed columns; properties grow beyond the RFC-011 baseline; the first property with reserved meaning narrows "schema-less".
- - a proposed solution to solve this could be: if we introduce manifest, we could also introduce a field name mapping there to avoid a reserved name - i.e. manifest would have something like (loose idea):
-  ```
-  - spend_props:
-    - {kind: "model", prop: "costsBreakdown"}
-    - {kind: "inference_endpoint", prop: "spend"}
-  ```
-- Effort: small. A validator in the catalog, a helper in the plugin SDK, documentation.
-- Reversibility: high. A plugin that stops emitting `spend` leaves no trace after its next run. The same fields map into Option C later.
+```proto
+message SpendClaim {
+  Basis basis = 1;                    // METERED, BILLED, INFRASTRUCTURE
+  string amount = 2;                  // decimal as string, not negative
+  string currency = 3;                // ISO 4217
+  string window_start = 4;            // UTC date, inclusive
+  string window_end = 5;              // UTC date, exclusive
+  SourceIdentity source_identity = 6;
+  repeated DailyAmount daily = 7;
+  string complete_through = 8;
+  int64 requests = 9;
+  string price_basis = 10;
+}
+
+message NodeClaim {
+  NodeID id = 1;
+  map<string, string> properties = 2;
+  repeated SpendClaim spend = 3;
+}
+
+message RelationClaim {
+  string kind = 1;
+  NodeID from = 2;
+  NodeID to = 3;
+  map<string, string> properties = 4;
+  repeated SpendClaim spend = 5;
+}
+```
+
+- Pros: typed in the contract; no reserved property name; additive, so existing plugins need no change; same table and same endpoints; one format for every source; required basis, currency and window make the adding rules enforceable.
+- Cons: changes the gRPC contract and the plugin SDK, additively; the catalog must store and return the new field; aggregation still runs in catalog code and not over typed SQL columns; spend still travels in the plugin snapshot and counts against the message limit.
+- Effort: small to medium. Proto field and generated code, storage with the claim, REST representation, checks of the rules the contract cannot express, documentation.
+- Reversibility: high. The field is additive; if it is dropped, its field number is reserved. Option C can reuse the same `SpendClaim` message.
+
+Variants considered and not taken: a generic `typedProperties` field (this is the wider question of how Naira types plugin data); `oneof` values in `properties` (changes the wire format for every plugin); a field name mapping in the plugin manifest (the manifest is not in code yet, and without a property name no mapping is needed).
 
 ### Option C: A typed spend message in the plugin contract with its own table and API
 
@@ -182,10 +207,15 @@ Plugins or sources expose spend as metrics; Naira shows Perses panels per [RFC-0
 | | UI change per source | Contract or schema change | Enforces adding rules | History | Drift toward cost store |
 |---|---|---|---|---|---|
 | A free keys | yes | no | no | no | low |
-| B reserved property | no | no | yes | window only | low |
+| B typed field on claims | no | additive proto field | yes | window only | low |
 | C typed message and table | no | yes | yes | possible | high |
 | D Prometheus | no | no | partly | yes | low |
 | E record nodes | no | no | yes | window only | medium |
+
+> window only (B and E): Naira shows the days of the configured window (default 30) exactly as the source returns them on each run. Each run replaces the previous figures, so nothing older than the window is kept. If someone wants last quarter's numbers, they look in the source.
+possible (C): with its own table we could decide to keep past windows, because the data no longer lives inside the plugin snapshot that gets replaced. It is not part of the option by default, it would be a further decision with its own storage growth.
+yes (D): Prometheus keeps history by design, for as long as its retention is configured.
+no (A): nothing is defined; each plugin stores whatever it chooses, usually a single total.
 
 ## How spend relates to development effort
 
@@ -215,11 +245,11 @@ Naira shows spend and deep-links to Apache DevLake or a commercial platform for 
 
 # Proposal
 
-Option B for spend, Option 1 for the relation to development effort. Option C stays the named next step with explicit triggers. Option 3 applies to DORA metrics: Naira links out and does not compute them.
+Option B (typed spend field on claims) for spend, Option 1 for the relation to development effort. Option C stays the named next step with explicit triggers. Option 3 applies to DORA metrics: Naira links out and does not compute them.
 
 ## Spend record format
 
-Plugins report spend in the reserved property `spend` on the node or relation the figure belongs to. The value is a JSON list of records with `schema_version: 1`.
+Plugins report spend in the spend field of the node or relation claim the figure belongs to.
 
 | Field | Required | Meaning |
 | --- | --- | --- |
@@ -240,7 +270,7 @@ Rules:
 - **Source total.** Each spend plugin emits one node of the new kind `spend_source` with the total the source reports for the window. Spend the plugin cannot attach to a catalog node stays there. Views compute "not attributable" as source total minus attributed spend.
 - **Placement.** A figure sits on the node it describes (`model`, `inference_endpoint`, `application`, `deployment`). The split of an application's spend by model sits on the existing relation between them, with totals only.
 - **No double reading.** Records on different node kinds are breakdowns of the same source total. A view adds within one kind, never across kinds.
-- **Validation.** An invalid record is dropped with an error naming plugin, node, field and reason. The rest of the snapshot is applied.
+- **Validation.** The contract enforces types. The catalog checks what the contract cannot express: required fields set, amount not negative, known currency code, window start before window end, daily dates inside the window. An invalid spend entry is dropped with a warning on the plugin run naming plugin, node, field and reason. The claim and the rest of the snapshot are applied. Today ValidateSnapshotInput rejects the whole snapshot on the first invalid claim, so this is new catalog behaviour.
 - **Privacy.** `source_identity` has no type for a person. Plugins aggregate user identifiers away before reporting.
 - **History.** None in Naira. Each run replaces the records with what the source returns for the window.
 
@@ -248,7 +278,7 @@ Size: a record with 30 daily values is about 1 KB, within the range RFC-011 exam
 
 ## Reading spend
 
-The UI needs totals and breakdowns over many nodes. Under Option B the catalog offers a read-only aggregation over the validated records, so the UI does not page through all nodes. Whether this is a new route or a parameter on the existing node routes is an open question. It adds no table and no write path.
+The UI needs totals and breakdowns over many nodes. Under Option B the catalog offers a read-only aggregation over the validated records, so the UI does not page through all nodes. Whether this is a new endpoint or a parameter on the existing node endpoint is an open question. It adds no table and no write path.
 
 ## Potential data to store
 
@@ -272,8 +302,6 @@ Option B is the start, not the end state:
 - Aggregation over properties exceeds an agreed response time at the sizes of RFC-011.
 - Spend records regularly exceed the per-message limit. (Could be adjusted if needed)
 - More than one consumer besides the Naira UI needs to query spend.
-
-The record fields are chosen so that the move is a mapping and not a redesign.
 
 ## How spend and delivery meet
 
@@ -306,7 +334,7 @@ Each is a separate feature. This RFC decides only what they share.
 
 ## What becomes an ADR
 
-- The spend record format and its rules.
+- The spend field on claims, the record format, its rules, how the catalog stores the field and how it appears in the REST API.
 - The `pull_request` kind, the marker rules and the evidence states.
 - A later decision on history, either Option C or an external store, when a trigger above is met.
 - A DDR for the spend map and for how evidence states are shown.
@@ -314,7 +342,7 @@ Each is a separate feature. This RFC decides only what they share.
 # Open questions
 
 1. Is Option B acceptable as a start for the maintainers, or do the aggregation needs of the first spend view already justify Option C? 
-2. Does the catalog's apply step support dropping one invalid record while applying the rest of a snapshot? 
+2. Does the catalog's apply step support dropping one invalid record while applying the rest of a snapshot? If not, it would make sense to add it.
 3. Is the read-only aggregation a new route or a parameter on existing node routes, and does it need an update of RFC-004? 
 4. Which catalog concept is the owner of record for spend: the `team` property, `owner` nodes from CODEOWNERS, or the project owner?
 5. Which plugin creates the relation between an `application` and its `deployment`? 
