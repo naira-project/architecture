@@ -143,10 +143,12 @@ Creating and changing an environment is a pull request. Deleting the vCluster di
 - A scheduled job puts every vCluster except dev/staging to sleep at 20:00 through the platform API (`vcluster platform sleep vcluster <name> --project <project>`), selecting instances by a label set in Git.
 - The platform removes the vCluster's pods and keeps its volume.
 - Karpenter then consolidates the emptied nodes; no NodePool is touched and Git is not changed.
-- Wakeup is either the mirror job at 07:00 (`vcluster platform wakeup`) or the first API request to the vCluster, which the platform treats as activity.
+- Wakeup is either the mirror job at 07:00 on weekdays (`vcluster platform wakeup`) or the first API request to the vCluster, which the platform treats as activity. Without a weekend wakeup, labelled vClusters sleep from Friday 20:00 to Monday 07:00.
 - Sleep changes runtime state, not the declared spec, in the same way a scale operation does; ArgoCD does not revert it.
-- The job runs on the host cluster with a platform access key scoped to sleep and wakeup.
+- The job runs on the host cluster as a ServiceAccount with a Role limited to `get`, `list` and `patch` on `VirtualClusterInstance` in the project namespace. It sets the same annotations as `vcluster platform sleep` and `wakeup`, through the kube-apiserver's aggregated management API. There is no platform access key.
 - Dev/staging is protected by not carrying the label; a second safeguard is an explicit deny-list in the job.
+
+> **Note (2026-12):** This decision first had the job use a platform access key scoped to sleep and wakeup. That is not possible on the free tier: sleep and wakeup are updates to the `VirtualClusterInstance`, and no project role grants only that (`loft-management-project-user` has no `update`). The in-cluster platform endpoint also has only a self-signed certificate. Host RBAC on the aggregated API does the same job with a namespace-scoped Role and no secret to store or rotate. Implemented in [test-infrastructure#74](https://github.com/naira-project/test-infrastructure/pull/74).
 
 ### Verification
 
@@ -161,6 +163,7 @@ EKS Auto Mode 1.36, ArgoCD 3.5, vCluster Platform 4.12 (free tier), vCluster 0.3
 | Platform sleep on the free tier | Works; `Sleeping` within 3 s, all host pods removed, volume kept |
 | Argo CD wakes a sleeping vCluster | No. 15 min asleep with an Application targeting it, `last-activity` unchanged |
 | Platform wakeup from the CLI | Works; `Ready` after 31 s, workloads back, etcd state intact |
+| Sleep and wakeup by a host ServiceAccount with a namespace Role | Works; `Sleeping`, then `Ready` 25 s after wakeup; listing across namespaces denied |
 | Fallback: tainted NodePool scaled to zero | Works; node gone in about 40 s, nothing rescheduled elsewhere, dev/staging pods untouched, restart in 63 s with the same volume |
 | Delete by Git removal | Pruned in 21 s; platform cleaned up in about 20 s |
 | Workload Application whose destination is already gone | Deleted cleanly within 20 s (ArgoCD 3.5.3, one run) |
@@ -183,7 +186,7 @@ EKS Auto Mode 1.36, ArgoCD 3.5, vCluster Platform 4.12 (free tier), vCluster 0.3
 - Deleting dev/staging needs an operator step after the pull request.
 - Sleep deletes running pods without draining; in-flight work in an ephemeral vCluster at 20:00 is lost.
 - Argo CD keeps reporting the last known state (`Synced/Healthy`) for a sleeping vCluster; it does not notice the pods are gone.
-- The job needs a platform access key; the platform is on the reconcile path for the stop as well as for provisioning.
+- The job's Role allows `patch` on every field of the instances in the project namespace, not only the sleep annotations; ArgoCD reverts declared fields. The platform is on the reconcile path for the stop as well as for provisioning.
 - ArgoCD shows connection errors for stopped vClusters overnight unless a sync window is set.
 - The platform registers clusters in ArgoCD with TLS verification off.
 - Host contract additions: a default `ebs.csi.eks.amazonaws.com` StorageClass, `config.loftHost` resolvable in-cluster.
