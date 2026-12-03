@@ -143,10 +143,12 @@ Creating and changing an environment is a pull request. Deleting the vCluster di
 - A scheduled job puts every vCluster except dev/staging to sleep at 20:00 through the platform API (`vcluster platform sleep vcluster <name> --project <project>`), selecting instances by a label set in Git.
 - The platform removes the vCluster's pods and keeps its volume.
 - Karpenter then consolidates the emptied nodes; no NodePool is touched and Git is not changed.
-- Wakeup is either the mirror job at 07:00 (`vcluster platform wakeup`) or the first API request to the vCluster, which the platform treats as activity.
+- Wakeup is either the mirror job at 07:00 (weekdays only, amended by [ADR-016](./016-daily-stop-as-host-serviceaccount.md)) (`vcluster platform wakeup`) or the first API request to the vCluster, which the platform treats as activity.
 - Sleep changes runtime state, not the declared spec, in the same way a scale operation does; ArgoCD does not revert it.
-- The job runs on the host cluster with a platform access key scoped to sleep and wakeup.
+- The job runs on the host cluster with a platform access key scoped to sleep and wakeup (amended by [ADR-016](./016-daily-stop-as-host-serviceaccount.md): a host ServiceAccount instead).
 - Dev/staging is protected by not carrying the label; a second safeguard is an explicit deny-list in the job.
+
+> **Note:** [ADR-016](./016-daily-stop-as-host-serviceaccount.md) amends this section. The job runs as a host ServiceAccount without a platform access key, and the wakeup runs only from Monday to Friday. ADR-016 also allows a mode in which a request does not wake a sleeping vCluster.
 
 ### Verification
 
@@ -183,7 +185,7 @@ EKS Auto Mode 1.36, ArgoCD 3.5, vCluster Platform 4.12 (free tier), vCluster 0.3
 - Deleting dev/staging needs an operator step after the pull request.
 - Sleep deletes running pods without draining; in-flight work in an ephemeral vCluster at 20:00 is lost.
 - Argo CD keeps reporting the last known state (`Synced/Healthy`) for a sleeping vCluster; it does not notice the pods are gone.
-- The job needs a platform access key; the platform is on the reconcile path for the stop as well as for provisioning.
+- The job needs a platform access key (amended by [ADR-016](./016-daily-stop-as-host-serviceaccount.md)); the platform is on the reconcile path for the stop as well as for provisioning.
 - ArgoCD shows connection errors for stopped vClusters overnight unless a sync window is set.
 - The platform registers clusters in ArgoCD with TLS verification off.
 - Host contract additions: a default `ebs.csi.eks.amazonaws.com` StorageClass, `config.loftHost` resolvable in-cluster.
