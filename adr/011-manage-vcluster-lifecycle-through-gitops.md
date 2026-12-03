@@ -148,7 +148,7 @@ Creating and changing an environment is a pull request. Deleting the vCluster di
 - The job runs on the host cluster with a platform access key scoped to sleep and wakeup (amended by [ADR-016](./016-daily-stop-as-host-serviceaccount.md): a host ServiceAccount instead).
 - Dev/staging is protected by not carrying the label; a second safeguard is an explicit deny-list in the job.
 
-> **Note:** [ADR-016](./016-daily-stop-as-host-serviceaccount.md) amends this section. The job runs as a host ServiceAccount without a platform access key, and the wakeup runs only from Monday to Friday.
+> **Note:** [ADR-016](./016-daily-stop-as-host-serviceaccount.md) amends this section. The job runs as a host ServiceAccount without a platform access key, and the wakeup runs only from Monday to Friday. ADR-016 also allows a mode in which a request does not wake a sleeping vCluster.
 
 ### Verification
 
