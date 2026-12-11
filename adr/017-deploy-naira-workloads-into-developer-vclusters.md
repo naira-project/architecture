@@ -93,13 +93,17 @@ Chosen guard: a `patches` entry on `sync.toHost.customResources` for ExternalSec
 
 An ExternalSecret without `target.name` is not rewritten (the patch skips an absent field): ESO names the host Secret after the host ExternalSecret, a generated name that cannot be listed in `secrets`, so developers must always set `target.name` (verified on a throwaway vCluster, two such ExternalSecrets got two different generated names, no collision). Not verified: other host names starting with `es-`.
 
+A tenant ExternalSecret can also read host Secrets: `spec.target.template.templateFrom[].secret` is resolved by the host ESO in the ExternalSecret's own namespace, which is the vCluster's host namespace. Verified on a throwaway vCluster (2026-12-11): a tenant ExternalSecret naming a host-only Secret in `templateFrom` put its content into `es-<name>` and, through the host copy, into the tenant. Chosen guard: a second `patches` entry on the same resource sets `spec.target.template.templateFrom` to `undefined`; on the host the field was gone and the content no longer leaked. Other fields (`dataFrom.sourceRef.generatorRef`, a short `refreshInterval`, the count of ExternalSecrets) are not guarded; a host-side admission policy that checks ExternalSecrets carrying the vCluster's `vcluster.loft.sh/managed-by` label is the stronger layer and is not built. The ESO flag `--unsafe-allow-generic-targets` (`target.manifest`) must stay off.
+
+The tenant's network is a separate assumption. The pro template, unlike the demo and e2e templates, has no tenant NetworkPolicy. Tenant pods run on the host and can reach OpenBao (plain HTTP), the node metadata service and other pods. The token checks above do not cover those paths; a tenant NetworkPolicy in the pro template is a prerequisite for `externalSecrets`, not yet done.
+
 ### Option D: Generalise the demo mechanism (chosen)
 
 PRO
 
 - Already proven live: the `demo` vCluster runs the full stack this way.
 - Uses the registration the Platform already provides, one Argo CD, one set of AppProjects.
-- Secrets never enter the tenant's reach.
+- Secrets reach the tenant only by name, from a per-vCluster list (see Secrets).
 
 CON
 
@@ -112,15 +116,15 @@ We will deploy Naira workloads only into vClusters, through one ApplicationSet t
 
 ### Selection
 
-`developers.yaml` gets an optional `stack` field. An entry without it is an empty vCluster, as today. `stack: dev` deploys `naira` and `test-dependencies` with a small footprint. `stack: demo` is the existing demo profile. The `demo: naira` field is replaced by `stack: demo`. Removing the field removes the stack; removing the entry removes the vCluster ([ADR-011](./011-manage-vcluster-lifecycle-through-gitops.md)).
+`developers.yaml` gets an optional `stack` field. An entry without it is an empty vCluster, as today. `stack: dev` deploys a small stack; today that is catalog, ui, portal and Keycloak, and test dependencies are added when a developer needs one. Renaming `demo: naira` to `stack: demo` is planned and not implemented: today `demo: naira` is unchanged and `stack` accepts only `dev`. Removing the field removes the stack; removing the entry removes the vCluster ([ADR-011](./011-manage-vcluster-lifecycle-through-gitops.md)).
 
 ### What a developer chooses
 
-The charts already expose the toggles: `catalog.plugins.<name>.enabled` for plugins, and flags for the test dependencies (MLflow, OpenMetadata, Langfuse, monitoring, sample apps). `stack` picks a profile with a default set. An optional file `gitops/vclusters/values/<name>/{naira,test-dependencies}.yaml` holds only what differs, and is reviewed like any pull request. CI renders each profile with its override and rejects keys outside an allow-list, for example image overrides or chart-managed Secrets. The vCluster `ResourceQuota` bounds what can be enabled. A plugin that needs a credential is off in the profiles until the developer seeds one under their path.
+The charts already expose the toggles: `catalog.plugins.<name>.enabled` for plugins, and flags for the test dependencies (MLflow, OpenMetadata, Langfuse, monitoring, sample apps). `stack` picks a profile with a default set. An optional file `gitops/vclusters/values/<name>/naira.yaml` (a `test-dependencies.yaml` follows with the test dependencies) holds only what differs, and is reviewed like any pull request. CI renders each profile with its override and a script rejects anything outside an allow-list: only `catalog.plugins.<name>.{enabled,schedule,env}`, one YAML document per file, env names of the form `[A-Z_][A-Z0-9_]*` with plain scalar values and no template syntax, and names that look like credentials. Image overrides and chart-managed Secrets are not allowed. The credential check is a name pattern, so review still matters for env values. The vCluster `ResourceQuota` bounds what can be enabled. A plugin that needs a credential is off in the profiles until the developer seeds one under their path.
 
 ### Mechanism
 
-One ApplicationSet reads `developers.yaml` and renders, per entry, a parent from a Local Chart in `test-infrastructure`. The parent creates the child Applications with sync waves (secrets, then `naira`, then `test-dependencies`, then ingress). Profiles are values files of that chart; per-developer overrides are an optional values file reviewed like any pull request.
+One ApplicationSet per profile (`naira-demo` for `demo: naira`, `naira-dev` for `stack: dev`) reads `developers.yaml` and renders, per entry, a parent from the same Local Chart in `test-infrastructure`. The parent creates the child Applications with sync waves (host secrets 0; host copy and the stack 1; `naira` 2). A `test-dependencies` child follows with the test dependencies. This keeps Applications in `test-infrastructure`; RFC-009 places Applications and ApplicationSets in `test-dependencies`, so the RFC needs updating when this ADR is accepted. Profiles are values files of that chart; per-developer overrides are an optional values file reviewed like any pull request.
 
 Destinations are the Argo CD clusters the Platform registers, addressed by the deterministic Platform proxy URL, as in the demo. A `clusters` generator selecting vClusters by label is not possible on vCluster 0.37.0: the chart schema rejects `integrations.argoCD.cluster` (the documented label field belongs to newer versions). It can replace the URL when vCluster is upgraded.
 
@@ -133,7 +137,7 @@ Developers create ExternalSecrets inside their vCluster. A namespaced `SecretSto
 - **Store per vCluster.** For each `developers.yaml` entry with a stack, GitOps creates in the host namespace `loft-default-v-<name>` a ServiceAccount `openbao-eso` and a namespaced `SecretStore` that logs in to OpenBao as that ServiceAccount (see "OpenBao access per vCluster"). A namespaced store can only be used by ExternalSecrets of its own namespace, so it needs no `conditions`.
 - **Sync, with the generic custom-resource sync.** The template sets `sync.toHost.customResources` for `externalsecrets.external-secrets.io/v1`, and `sync.fromHost.customResources` for `secretstores.external-secrets.io/v1` with `scope: Namespaced` and a `mappings.byName` entry for that vCluster's store. The tenant's ExternalSecrets land in the host namespace, where the host ESO reconciles them. The tenant must have the ESO CRDs, and must not run its own ESO, which would race the host's.
 - **Secrets come back by name, from a per-vCluster list.** The host ESO writes the target Secret into the host namespace, and `sync.fromHost.secrets.mappings.byName` maps it into the tenant. No pattern is possible: a prefix such as `"/app-*"` is rejected (the key must be a valid object name), and the only wildcard for the vCluster's own namespace, `"": "default/*"`, would sync every Secret there. That namespace also holds the control plane's certificates (`<name>-certs`), its admin kubeconfig (`vc-<name>`), the Platform API key and the Helm release Secrets. So each vCluster lists the Secret names it needs, in its `developers.yaml` entry or per-developer values file, and CI limits the name shape. The vCluster chart passes the list to the instance as a template parameter (`fromHostSecrets`, comma-separated), and the template renders one mapping per name with a `range` loop. Verified on `jagdeepm-dev`: listed names synced and an unlisted Secret did not. Adding a name recreated that vCluster's control-plane pod within about 90 seconds and did not touch any other vCluster, so a new Secret name costs a pull request and a short restart of one vCluster, not a shared template change.
-- **Cluster-scoped stores are the hole.** An ExternalSecret that names a host `ClusterSecretStore` is passed to the host as is, even when the store was never synced into the tenant. The host ESO then uses it if the store's `conditions` allow the namespace. A store whose conditions named another namespace was denied (`denied by spec.condition`), and one whose conditions admitted the vCluster's namespace was used. `ClusterSecretStore` objects cannot be hidden per vCluster, because name mappings need `scope: Namespaced`. Every host `ClusterSecretStore` must therefore carry `conditions.namespaces` that exclude `loft-default-v-*`. On the sandbox, `openbao-platform` has no conditions today, so test-infrastructure#76 is a prerequisite, and CI checks every store.
+- **Cluster-scoped stores are the hole.** An ExternalSecret that names a host `ClusterSecretStore` is passed to the host as is, even when the store was never synced into the tenant. The host ESO then uses it if the store's `conditions` allow the namespace. A store whose conditions named another namespace was denied (`denied by spec.condition`), and one whose conditions admitted the vCluster's namespace was used. `ClusterSecretStore` objects cannot be hidden per vCluster, because name mappings need `scope: Namespaced`. `conditions.namespaces` is an allow-list of namespaces, not an exclusion, and a store without it admits every namespace. Every host `ClusterSecretStore` must therefore carry an allow-list that contains no tenant namespace (`loft-default-v-*`). On the sandbox, `openbao-platform` has no conditions today, so test-infrastructure#76 is a prerequisite. A CI check that fails while any entry has `externalSecrets: true` and a store lacks conditions is planned and does not exist yet: today only a comment in `developers.yaml` guards it.
 - **Seeding.** A developer's values live under `secret/vclusters/loft-default-v-<name>/`, written by Platform Engineering for now (see "OpenBao access per vCluster").
 - **Generated passwords.** Passwords used only inside a vCluster (PostgreSQL, Keycloak) come from an ESO `Password` generator with `refreshPolicy: CreatedOnce`, written into the host namespace and synced in by name for the stack. A `stack: dev` vCluster needs nothing seeded.
 - **Demo.** `stack: demo` keeps its dedicated store and paths until it moves onto the same per-vCluster store.
@@ -143,7 +147,7 @@ Developers create ExternalSecrets inside their vCluster. A namespaced `SecretSto
 Today every OpenBao role is bound to ESO's own ServiceAccount (`external-secrets/external-secrets`), and the store picks the role. Isolation between consumers therefore rests only on each store's `conditions` (test-infrastructure#76), not on OpenBao: whoever may use a store gets its role's policy. For tenants that is too weak, so each vCluster gets its own identity, which OpenBao verifies through the Kubernetes TokenReview API.
 
 - **Identity.** The ServiceAccount `openbao-eso` in the vCluster's host namespace. A tenant cannot create ServiceAccounts there: `sync.toHost.serviceAccounts` stays off, `sync.toHost.stores` stays off, and no tenant pod can run under a host ServiceAccount.
-- **One role and one policy for all vClusters (chosen, verified).** The role `vc` is bound to the name `openbao-eso` in the namespaces `loft-default-v-*`. Its policy is written once, with the caller's namespace templated from the token's identity alias metadata:
+- **One role and one policy for all vClusters (chosen; verified on stand-in names, see below).** The role `vc` is bound to the name `openbao-eso` in the namespaces `loft-default-v-*`. Its policy is written once, with the caller's namespace templated from the token's identity alias metadata:
   ```hcl
   path "secret/data/vclusters/{{identity.entity.aliases.<kubernetes mount accessor>.metadata.service_account_namespace}}/*"     { capabilities = ["read"] }
   path "secret/metadata/vclusters/{{identity.entity.aliases.<kubernetes mount accessor>.metadata.service_account_namespace}}/*" { capabilities = ["list", "read"] }
@@ -157,7 +161,7 @@ Today every OpenBao role is bound to ESO's own ServiceAccount (`external-secrets
 
 ### Charts and values
 
-Workload Charts come from the source [ADR-015](https://github.com/naira-project/architecture/pull/37) selects, pinned by version. Values live in `test-infrastructure` and are layered: shared base, profile, optional per-developer file. No chart is sourced from a Git path outside `test-infrastructure`. CI renders every profile and fails on a rendered `Secret` or on AWS-specific configuration in workload values.
+Workload Charts come from the source [ADR-015](https://github.com/naira-project/architecture/pull/37) selects, pinned by version. Values live in `test-infrastructure` and are layered: shared base, profile, optional per-developer file. No chart is sourced from a Git path outside `test-infrastructure`. CI renders every profile and rejects demo-only parts in the dev profile. A check for rendered `Secret` objects or AWS-specific configuration in workload values is not implemented.
 
 ### Existing host deployment
 
@@ -186,6 +190,7 @@ The hand-applied `naira` and `test-dependencies` Applications on the host are re
 ### Open items to verify
 
 - The same checks against the real `loft-default-v-*` pattern and role names (the tests used `adr017-*` names).
+- A tenant NetworkPolicy in the pro template, a host-side admission policy for tenant ExternalSecrets, and a CI gate on `externalSecrets` (see above).
 - The host copy and the `es-` prefix under Argo CD (only rendered, and run by hand on a throwaway, so far).
 - Which other host-namespace resources the host ESO would act on for a tenant ExternalSecret beyond its target Secret (the generators and `PushSecret` are not synced, which was not tested).
 - Whether vCluster fixes the label inheritance upstream, which would make the host copy unnecessary.
