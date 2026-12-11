@@ -73,7 +73,7 @@ Charts are never sourced from Git paths in other repositories. A Git-path source
 
 ## Consequences
 
-- Sandbox Argo CD registers `ghcr.io/naira-project/charts` as a public OCI Helm repository alongside the ECR one.
+- Argo CD needs no repository registration or credentials for the public GHCR charts; only the ECR mirror is registered.
 - Workload Chart upgrades are one-line changes. Unreleased chart changes have to be released before they can be deployed.
 - A GHCR outage blocks Workload Chart syncs on the sandbox; running workloads are not affected.
 - `gitops/charts.txt` and the Helm mirror workflow stay scoped to Platform Charts.
@@ -83,5 +83,6 @@ Charts are never sourced from Git paths in other repositories. A Git-path source
 
 - [RFC-009: One Deployment Path for Naira](../rfc/rfc-009-deployment-consolidation.md)
 - [ADR-007: Rebuild the Naira Testbed on AWS EKS](./007-testbed-aws-rebuild.md)
-- [naira-project/test-infrastructure#65](https://github.com/naira-project/test-infrastructure/pull/65): implementation
+- [ADR-017: Deploy Naira Workloads into Developer vClusters](https://github.com/naira-project/architecture/pull/40): where the charts are deployed
+- [naira-project/test-infrastructure#65](https://github.com/naira-project/test-infrastructure/pull/65): first implementation on the host cluster, closed in favour of ADR-017
 - [Argo CD: Helm OCI repositories](https://argo-cd.readthedocs.io/en/stable/user-guide/helm/#oci-helm-repositories)
