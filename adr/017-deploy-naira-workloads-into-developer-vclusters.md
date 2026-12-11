@@ -74,6 +74,15 @@ Verified on the sandbox (vCluster 0.37.0, current license) on `jagdeepm-dev`, 20
 | `integrations.externalSecrets` (sync host ClusterSecretStores into the tenant) | Not possible: it is a vCluster Pro feature, and the syncer refuses to start (`vcp-distro-integrations-external-secrets` is not available in the license). It would also expose the shared store |
 | Generic custom-resource sync: ExternalSecrets to the host, a namespaced `SecretStore` from the host | Chosen. Works on the current license |
 
+#### Getting the generated Secret into the tenant
+
+Verified on `jagdeepm-dev`, 2026-12-11, with a throwaway vCluster that used the chosen sync settings, the OpenBao role `vc` pattern (as `adr017-vc` bound to `loft-default-v-adr017-*`) and, for the last step, a `fake` provider.
+
+- The tenant gets the ESO CRDs and the `default/openbao` SecretStore without installing anything. A tenant ExternalSecret reaches the host ESO, reads its own `vclusters/<host namespace>/*` path, and is denied another vCluster's path and `demo/hello` through that store. The status of the tenant's ExternalSecret mirrors the host's (`SecretSynced` and the error state).
+- **The Secret ESO creates is not synced into the tenant.** ESO copies the host ExternalSecret's labels onto the Secret, including `vcluster.loft.sh/managed-by`, so the vCluster treats it as its own to-host object and skips the `fromHost.secrets` mapping. Removing those labels (and the `vcluster.loft.sh/object-*` annotations) by hand made it sync within seconds. Blanking them with a `patches` entry on the ExternalSecret has no effect (the vCluster re-adds them), and ESO `template.metadata.labels` can change a value but not remove the key.
+- **Chosen workaround: a label-free host copy.** A host-side chart (made by the platform, not by the vCluster) renders a `kubernetes`-provider store, a ServiceAccount whose Role can `get` only the listed Secret names, and one ExternalSecret `<name>-copy` per name. The template maps `<name>-copy` to `default/<name>`, so developers list the Secret their ExternalSecret creates. The copy synced into the tenant with the right value.
+- Cost: one more Application per vCluster, and a Secret exists twice on the host. A store `hostsecrets` is visible by name to a tenant ExternalSecret; its Role limits it to the listed Secrets, which the tenant created itself.
+
 ### Option D: Generalise the demo mechanism (chosen)
 
 PRO
@@ -157,6 +166,7 @@ The hand-applied `naira` and `test-dependencies` Applications on the host are re
 ### Negative
 
 - Argo CD depends on the Platform proxy for every tenant destination.
+- A tenant's ExternalSecret target is not synced back directly; each listed Secret has a platform-made host copy (see above). Drop it if vCluster stops marking ESO-created Secrets as its own.
 - The template's list of synced Secret names is static and must match what the host namespace chart writes; changing it restarts the vClusters that follow the template (see test-infrastructure#77).
 - Each vCluster adds a host ServiceAccount and `SecretStore`. OpenBao values of a removed vCluster are not deleted automatically.
 - Secrets reach the tenant by name, so a developer lists each Secret name in Git, and a change restarts that vCluster's control plane for about 90 seconds.
@@ -165,8 +175,9 @@ The hand-applied `naira` and `test-dependencies` Applications on the host are re
 
 ### Open items to verify
 
-- That no tenant can obtain a token for `openbao-eso` in its host namespace (a test on a real vCluster with ServiceAccount sync off), and the same checks against the real `loft-default-v-*` pattern.
-- The status of the synced ExternalSecret in the tenant did not reflect the host's `SecretSynced`; developers will read the status on the host copy unless a patch syncs it back.
+- That no tenant can obtain a token for `openbao-eso` in its host namespace (it was not tried in the live test), and the same checks against the real `loft-default-v-*` pattern and role names.
+- What else a tenant ExternalSecret can reach by naming the `hostsecrets` store or another store in its host namespace, and the host copy under Argo CD (only rendered so far).
+- Whether vCluster fixes the label inheritance upstream, which would make the host copy unnecessary.
 - The deletion order described above.
 - How `stack: dev` is sized (resource requests so Karpenter adds nodes, quotas).
 
