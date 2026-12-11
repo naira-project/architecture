@@ -24,7 +24,7 @@ Developers need the same stack in their own vCluster, with their own overrides, 
 - Git is the only writer ([ADR-011](./011-manage-vcluster-lifecycle-through-gitops.md)). A developer opts in with a pull request.
 - Developers create their own ExternalSecrets inside their vCluster.
 - A tenant must not be able to read host secrets or another tenant's secrets.
-- As little self-built automation as possible; use what the Platform and Argo CD provide.
+- As little self-built automation as possible; use what the Platform and Argo CD provide (limited to what the current license includes).
 - The same chart artifacts as other environments ([ADR-015](https://github.com/naira-project/architecture/pull/37)).
 
 ## Alternatives considered
@@ -66,11 +66,13 @@ CON
 
 ### Secrets: how a tenant gets its own ExternalSecrets
 
+Verified on the sandbox (vCluster 0.37.0, current license) on `jagdeepm-dev`, 2026-12-11, with fake-provider stores.
+
 | Option | Verdict |
 | --- | --- |
 | Host ESO writes named Secrets into the host namespace, the template syncs them in (the demo today) | Rejected for developers: they cannot create ExternalSecrets, and every new Secret needs a template change that restarts every vCluster that follows it |
-| Sync the host's ClusterSecretStores into the tenant (`integrations.externalSecrets.sync.fromHost.clusterStores`) with the shared `openbao-platform` store | Rejected: its role reads all of OpenBao |
-| Sync only a per-vCluster ClusterSecretStore, bound to that vCluster's namespace and to an OpenBao role limited to that vCluster's path | Chosen |
+| `integrations.externalSecrets` (sync host ClusterSecretStores into the tenant) | Not possible: it is a vCluster Pro feature, and the syncer refuses to start (`vcp-distro-integrations-external-secrets` is not available in the license). It would also expose the shared store |
+| Generic custom-resource sync: ExternalSecrets to the host, a namespaced `SecretStore` from the host | Chosen. Works on the current license |
 
 ### Option D: Generalise the demo mechanism (chosen)
 
@@ -101,20 +103,38 @@ The charts already expose the toggles: `catalog.plugins.<name>.enabled` for plug
 
 One ApplicationSet reads `developers.yaml` and renders, per entry, a parent from a Local Chart in `test-infrastructure`. The parent creates the child Applications with sync waves (secrets, then `naira`, then `test-dependencies`, then ingress). Profiles are values files of that chart; per-developer overrides are an optional values file reviewed like any pull request.
 
-Destinations are the Argo CD clusters the Platform registers. The target is to discover them with a `clusters` generator, using labels the Platform puts on the cluster Secret (`integrations.argoCD.cluster.metadata.labels`), so no Platform URL is built by hand. Until a test on a live instance shows that the labels are applied and can carry a per-instance value, the deterministic proxy URL stays, as in the demo.
+Destinations are the Argo CD clusters the Platform registers, addressed by the deterministic Platform proxy URL, as in the demo. A `clusters` generator selecting vClusters by label is not possible on vCluster 0.37.0: the chart schema rejects `integrations.argoCD.cluster` (the documented label field belongs to newer versions). It can replace the URL when vCluster is upgraded.
 
 The Platform-managed `deploy.argoCD.applications` is not used (Option B).
 
 ### Secrets
 
-Developers create ExternalSecrets inside their vCluster. They resolve through a per-vCluster `ClusterSecretStore` on the host, so no tenant can read anything outside its own OpenBao path.
+Developers create ExternalSecrets inside their vCluster. A namespaced `SecretStore` in the vCluster's host namespace is the only store they can use, so no tenant can read anything outside its own OpenBao path.
 
-- **Store per vCluster.** For each `developers.yaml` entry with a stack, GitOps creates a host `ClusterSecretStore` `openbao-<name>` and an OpenBao Kubernetes-auth role `vc-<name>`. The role's policy reads only `secret/vclusters/<name>/*`. The store's `conditions.namespaces` admits only the vCluster's host namespace `loft-default-v-<name>`.
-- **Sync into the tenant.** The template enables `integrations.externalSecrets` with `sync.fromHost.clusterStores` and a selector that matches only the vCluster's own store (a label carrying its name). `sync.toHost.stores` stays off, so a tenant cannot define its own store, which would otherwise let it pick another backend or ServiceAccount. The Platform syncs the tenant's ExternalSecrets to the host namespace, where the host ESO reconciles them. The resulting Secrets are synced back into the tenant.
-- **Every other store is closed to tenants.** An ExternalSecret that names a store the tenant cannot see still reaches the host ESO under its host namespace. Each host store, such as `openbao-platform`, must therefore carry `conditions.namespaces` that exclude `loft-default-v-*`. This is the boundary that holds, not the selector. CI checks it.
-- **Seeding.** A developer's values live under `secret/vclusters/<name>/` and are written by whoever seeds OpenBao; the stack's own ExternalSecrets can read them.
-- **Generated passwords.** Passwords used only inside a vCluster (PostgreSQL, Keycloak) still come from an ESO `Password` generator with `refreshPolicy: CreatedOnce`, written into the host namespace and synced in by name for the stack. A `stack: dev` vCluster needs nothing seeded.
+- **Store per vCluster.** For each `developers.yaml` entry with a stack, GitOps creates in the host namespace `loft-default-v-<name>` a ServiceAccount `openbao-eso` and a namespaced `SecretStore` that logs in to OpenBao as that ServiceAccount (see "OpenBao access per vCluster"). A namespaced store can only be used by ExternalSecrets of its own namespace, so it needs no `conditions`.
+- **Sync, with the generic custom-resource sync.** The template sets `sync.toHost.customResources` for `externalsecrets.external-secrets.io/v1`, and `sync.fromHost.customResources` for `secretstores.external-secrets.io/v1` with `scope: Namespaced` and a `mappings.byName` entry for that vCluster's store. The tenant's ExternalSecrets land in the host namespace, where the host ESO reconciles them. The tenant must have the ESO CRDs, and must not run its own ESO, which would race the host's.
+- **Secrets come back by name, from a per-vCluster list.** The host ESO writes the target Secret into the host namespace, and `sync.fromHost.secrets.mappings.byName` maps it into the tenant. No pattern is possible: a prefix such as `"/app-*"` is rejected (the key must be a valid object name), and the only wildcard for the vCluster's own namespace, `"": "default/*"`, would sync every Secret there. That namespace also holds the control plane's certificates (`<name>-certs`), its admin kubeconfig (`vc-<name>`), the Platform API key and the Helm release Secrets. So each vCluster lists the Secret names it needs, in its `developers.yaml` entry or per-developer values file, and CI limits the name shape. The vCluster chart passes the list to the instance as a template parameter (`fromHostSecrets`, comma-separated), and the template renders one mapping per name with a `range` loop. Verified on `jagdeepm-dev`: listed names synced and an unlisted Secret did not. Adding a name recreated that vCluster's control-plane pod within about 90 seconds and did not touch any other vCluster, so a new Secret name costs a pull request and a short restart of one vCluster, not a shared template change.
+- **Cluster-scoped stores are the hole.** An ExternalSecret that names a host `ClusterSecretStore` is passed to the host as is, even when the store was never synced into the tenant. The host ESO then uses it if the store's `conditions` allow the namespace. A store whose conditions named another namespace was denied (`denied by spec.condition`), and one whose conditions admitted the vCluster's namespace was used. `ClusterSecretStore` objects cannot be hidden per vCluster, because name mappings need `scope: Namespaced`. Every host `ClusterSecretStore` must therefore carry `conditions.namespaces` that exclude `loft-default-v-*`. On the sandbox, `openbao-platform` has no conditions today, so test-infrastructure#76 is a prerequisite, and CI checks every store.
+- **Seeding.** A developer's values live under `secret/vclusters/loft-default-v-<name>/`, written by Platform Engineering for now (see "OpenBao access per vCluster").
+- **Generated passwords.** Passwords used only inside a vCluster (PostgreSQL, Keycloak) come from an ESO `Password` generator with `refreshPolicy: CreatedOnce`, written into the host namespace and synced in by name for the stack. A `stack: dev` vCluster needs nothing seeded.
 - **Demo.** `stack: demo` keeps its dedicated store and paths until it moves onto the same per-vCluster store.
+
+### OpenBao access per vCluster
+
+Today every OpenBao role is bound to ESO's own ServiceAccount (`external-secrets/external-secrets`), and the store picks the role. Isolation between consumers therefore rests only on each store's `conditions` (test-infrastructure#76), not on OpenBao: whoever may use a store gets its role's policy. For tenants that is too weak, so each vCluster gets its own identity, which OpenBao verifies through the Kubernetes TokenReview API.
+
+- **Identity.** The ServiceAccount `openbao-eso` in the vCluster's host namespace. A tenant cannot create ServiceAccounts there: `sync.toHost.serviceAccounts` stays off, `sync.toHost.stores` stays off, and no tenant pod can run under a host ServiceAccount.
+- **One role and one policy for all vClusters (chosen, verified).** The role `vc` is bound to the name `openbao-eso` in the namespaces `loft-default-v-*`. Its policy is written once, with the caller's namespace templated from the token's identity alias metadata:
+  ```hcl
+  path "secret/data/vclusters/{{identity.entity.aliases.<kubernetes mount accessor>.metadata.service_account_namespace}}/*"     { capabilities = ["read"] }
+  path "secret/metadata/vclusters/{{identity.entity.aliases.<kubernetes mount accessor>.metadata.service_account_namespace}}/*" { capabilities = ["list", "read"] }
+  ```
+  A vCluster can read only `secret/vclusters/loft-default-v-<name>/*`, and OpenBao enforces that from the verified ServiceAccount namespace, not from a store setting. Adding or removing a vCluster needs no OpenBao change. The seed job writes the policy once, resolving the mount accessor from `bao auth list`.
+- **Fallback, not needed: a role and a policy per vCluster.** Had OpenBao 2.5.3 (chart 0.28.2) not bound a role to a namespace pattern, an ApplicationSet over `developers.yaml` runs a Job in the OpenBao namespace per vCluster. It logs in as a ServiceAccount whose role `vc-provisioner` may write only `sys/policies/acl/vc-*` and `auth/kubernetes/role/vc-*`, and creates `vc-<name>` bound to `openbao-eso` in `loft-default-v-<name>` with the policy for that path. The Job is platform-owned and reviewed in Git. It never holds the root token, which exists only for the init and seed Jobs.
+- **Verified on the sandbox (OpenBao 2.5.3, 2026-12-11)** with a throwaway role, policy and paths, since deleted. A role bound to `openbao-eso` in `adr017-*` accepted logins from `adr017-a` and `adr017-b`. A login from another namespace was refused (`namespace not authorized`), as was a login from another ServiceAccount name in a matching namespace (`service account name not authorized`). With the templated policy, a token from `adr017-a` read `secret/vclusters/adr017-a/*`, got 403 on `secret/vclusters/adr017-b/*`, on `secret/testbed/*`, and could not list `secret/vclusters`. A namespaced `SecretStore` using `serviceAccountRef: openbao-eso` became `Valid`, an ExternalSecret for its own path synced, and one for the other path failed with `could not get secret data from provider`. Not verified: that no tenant can obtain a token for the host ServiceAccount, which follows from the syncs staying off and needs a test on a real vCluster.
+- **Not chosen.** Extending the seed job with a list of vClusters needs a manual run per change and drifts from `developers.yaml`. A `ClusterSecretStore` per vCluster cannot be hidden from other tenants (name mappings need `scope: Namespaced`).
+- **Writing values.** Developers have no OpenBao login in this decision. Platform Engineering writes `secret/vclusters/loft-default-v-<name>/*` with `scripts/openbao.sh`, and a self-service writer (the `developer-scratch` policy already exists, with no role) is a later decision.
+- **Removal.** Removing an entry deletes the host namespace, the ServiceAccount and the store. The values under `secret/vclusters/loft-default-v-<name>/` stay until Platform Engineering deletes them, and a new vCluster with the same name would read them. `openbao.sh` gets a cleanup command.
 
 ### Charts and values
 
@@ -138,16 +158,15 @@ The hand-applied `naira` and `test-dependencies` Applications on the host are re
 
 - Argo CD depends on the Platform proxy for every tenant destination.
 - The template's list of synced Secret names is static and must match what the host namespace chart writes; changing it restarts the vClusters that follow the template (see test-infrastructure#77).
-- Each vCluster adds a host `ClusterSecretStore` and an OpenBao role to create and delete with it.
+- Each vCluster adds a host ServiceAccount and `SecretStore`. OpenBao values of a removed vCluster are not deleted automatically.
+- Secrets reach the tenant by name, so a developer lists each Secret name in Git, and a change restarts that vCluster's control plane for about 90 seconds.
 - A full stack does not fit the current per-vCluster quota; `stack: dev` has to stay small, and quotas and node pools need sizing as stacks multiply.
 - Deleting a vCluster before its Applications leaves their resources behind. The generated Applications carry the resources finalizer and are removed with the entry, but the order must be verified on a live instance before the first developer opts in.
 
 ### Open items to verify
 
-- That the Platform syncs the generated Secret back into the tenant, and that a tenant cannot make the host ESO use a store whose `conditions` exclude the vCluster's namespace.
-- How the OpenBao role and policy per vCluster are created from `developers.yaml` (extending the seed job, or OpenBao configuration as code), and how a vCluster's store ServiceAccount is bound to its role.
-
-- Whether the Platform applies `cluster.metadata.labels` with a per-instance value from a template parameter, to enable the `clusters` generator.
+- That no tenant can obtain a token for `openbao-eso` in its host namespace (a test on a real vCluster with ServiceAccount sync off), and the same checks against the real `loft-default-v-*` pattern.
+- The status of the synced ExternalSecret in the tenant did not reflect the host's `SecretSynced`; developers will read the status on the host copy unless a patch syncs it back.
 - The deletion order described above.
 - How `stack: dev` is sized (resource requests so Karpenter adds nodes, quotas).
 
