@@ -91,7 +91,7 @@ Verified on `jagdeepm-dev`, 2026-12-11, on a throwaway vCluster with `externalSe
 
 Chosen guard: a `patches` entry on `sync.toHost.customResources` for ExternalSecrets rewrites `spec.target.name` to `es-<name>` on the way to the host and strips the prefix on the way back. With it, Merge and Owner attempts at `<name>-certs`, `vc-<name>` and `vcluster-platform-api-key` changed nothing, and an ordinary ExternalSecret still produced `es-<name>`. Reads through the `hostsecrets` store of the host copy were limited to the listed names by its Role: a read of `vc-<name>` and a `find` over all Secrets were denied. The host copy reads `es-<name>`.
 
-Not verified: an ExternalSecret without `target.name` (it defaults to the host ExternalSecret's hashed name, which should not collide), and other host names starting with `es-`.
+An ExternalSecret without `target.name` is not rewritten (the patch skips an absent field): ESO names the host Secret after the host ExternalSecret, a generated name that cannot be listed in `secrets`, so developers must always set `target.name` (verified on a throwaway vCluster, two such ExternalSecrets got two different generated names, no collision). Not verified: other host names starting with `es-`.
 
 ### Option D: Generalise the demo mechanism (chosen)
 
@@ -186,7 +186,7 @@ The hand-applied `naira` and `test-dependencies` Applications on the host are re
 ### Open items to verify
 
 - The same checks against the real `loft-default-v-*` pattern and role names (the tests used `adr017-*` names).
-- The `es-` target prefix with an ExternalSecret that has no `target.name`, and the host copy and prefix under Argo CD (only rendered, and run by hand on a throwaway, so far).
+- The host copy and the `es-` prefix under Argo CD (only rendered, and run by hand on a throwaway, so far).
 - Which other host-namespace resources the host ESO would act on for a tenant ExternalSecret beyond its target Secret (the generators and `PushSecret` are not synced, which was not tested).
 - Whether vCluster fixes the label inheritance upstream, which would make the host copy unnecessary.
 - The deletion order described above.
