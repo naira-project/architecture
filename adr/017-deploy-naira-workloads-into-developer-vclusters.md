@@ -85,6 +85,14 @@ Verified on `jagdeepm-dev`, 2026-12-11, with a throwaway vCluster that used the 
 
 A tenant cannot obtain a token for `openbao-eso` (verified on `jagdeepm-dev`, 2026-12-11, on a throwaway vCluster with `externalSecrets: true`). Three tokens were checked with a host `TokenReview`, the check OpenBao's Kubernetes login makes: a `TokenRequest` for a tenant ServiceAccount named `openbao-eso`, the default-mounted token of a pod running as it, and a projected `serviceAccountToken` of the same pod. All three were rejected (`invalid bearer token`), because the tenant's tokens are signed by the vCluster, not the host. A token for the real host ServiceAccount authenticated as `system:serviceaccount:<host namespace>:openbao-eso`. Tenant pods run on the host as the shared ServiceAccount `vc-workload-<name>` with `automountServiceAccountToken: false`, which the role does not accept. This holds only while `sync.toHost.serviceAccounts` stays off and nothing hands the tenant a host token; rerun the check if either changes. A real OpenBao login was not tried.
 
+#### A tenant ExternalSecret can write into the host namespace
+
+Verified on `jagdeepm-dev`, 2026-12-11, on a throwaway vCluster with `externalSecrets: true`. The host `target.name` is the tenant's choice, and the host ESO acts on it in the vCluster's host namespace, which also holds the control plane's Secrets. Without a guard, an ExternalSecret with `creationPolicy: Merge` added a key to `<name>-certs` (CA keys), and one with `creationPolicy: Owner` replaced all data of `vc-<name>` (the control plane's own Secret). This applies to any ExternalSecret sync to the host, whatever the store.
+
+Chosen guard: a `patches` entry on `sync.toHost.customResources` for ExternalSecrets rewrites `spec.target.name` to `es-<name>` on the way to the host and strips the prefix on the way back. With it, Merge and Owner attempts at `<name>-certs`, `vc-<name>` and `vcluster-platform-api-key` changed nothing, and an ordinary ExternalSecret still produced `es-<name>`. Reads through the `hostsecrets` store of the host copy were limited to the listed names by its Role: a read of `vc-<name>` and a `find` over all Secrets were denied. The host copy reads `es-<name>`.
+
+Not verified: an ExternalSecret without `target.name` (it defaults to the host ExternalSecret's hashed name, which should not collide), and other host names starting with `es-`.
+
 ### Option D: Generalise the demo mechanism (chosen)
 
 PRO
@@ -178,7 +186,8 @@ The hand-applied `naira` and `test-dependencies` Applications on the host are re
 ### Open items to verify
 
 - The same checks against the real `loft-default-v-*` pattern and role names (the tests used `adr017-*` names).
-- What else a tenant ExternalSecret can reach by naming the `hostsecrets` store or another store in its host namespace, and the host copy under Argo CD (only rendered so far).
+- The `es-` target prefix with an ExternalSecret that has no `target.name`, and the host copy and prefix under Argo CD (only rendered, and run by hand on a throwaway, so far).
+- Which other host-namespace resources the host ESO would act on for a tenant ExternalSecret beyond its target Secret (the generators and `PushSecret` are not synced, which was not tested).
 - Whether vCluster fixes the label inheritance upstream, which would make the host copy unnecessary.
 - The deletion order described above.
 - How `stack: dev` is sized (resource requests so Karpenter adds nodes, quotas).
