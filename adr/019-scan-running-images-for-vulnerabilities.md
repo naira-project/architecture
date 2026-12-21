@@ -177,7 +177,7 @@ There is no deadline (SLA) for fixes. Report-only means nobody must act by a cer
 
 During implementation, make sure that these items are true:
 
-- CI renders the pinned chart with our values and validates it with `kubeconform`. CI checks that client-server mode is on, the extra scanners are off, at most 3 scans run at a time, reports live 24 hours, the operator has no access to Secrets outside its namespace, no `ServiceMonitor` and no admission webhook are rendered, and the pods land on the right pools.
+- CI renders the pinned chart with our values and validates it with `kubeconform`.
 - After the sync, every running image on the host has a `VulnerabilityReport` and an `SbomReport`, or a failed scan that is listed as a known gap.
 - The synced pods of a developer and of an E2E vCluster get reports.
 - A naira image from GHCR gets a report.
