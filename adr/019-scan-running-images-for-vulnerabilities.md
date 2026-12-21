@@ -75,7 +75,7 @@ CON
 PRO
 
 - Runs in the cluster. It watches the workloads and scans each running image, from any registry.
-- For private images it uses the pull secrets of the pod. It needs no registry credentials of its own.
+- For private images it can use a pull secret that we give it.
 - It writes the results as Kubernetes resources (`VulnerabilityReport`, `SbomReport`) next to the workload. They are deleted with the workload.
 - Each scanner (CVE, SBOM, configuration, RBAC, secrets) can be turned on or off.
 - It exposes Prometheus metrics for a later Grafana dashboard.
@@ -126,6 +126,12 @@ We do not block at admission (Option D). We decide on blocking later, when we kn
 - The operator and the Trivy server run on the `infra` NodePool, like the other platform controllers. They are small.
 - The scan jobs run on the `ephemeral` NodePool (spot, scales to zero). They are short and come in bursts.
 
+### Access
+
+- The operator can read Secrets only in its own namespace. It does not use the pull secrets of the scanned pods. To do that, it would need read and write access to every Secret on the host, including the Argo CD credentials, the secrets from OpenBao and the secrets of every vCluster.
+- Today every running image is public. When a private image runs, we sync one pull secret for it from OpenBao into the scanner's namespace and name it in the configuration.
+- The Trivy server has no password. A network policy lets only the scan jobs reach it. Thus, a pod in a vCluster cannot send fake data to its cache and hide CVEs.
+
 ### Installation
 
 - The chart goes through the ECR mirror: one ECR Helm repository in the governance root, and the version is pinned in the chart list.
@@ -163,7 +169,7 @@ There is no deadline (SLA) for fixes. Report-only means nobody must act by a cer
 - Scan jobs and the Trivy server use capacity on the `ephemeral` and `infra` pools. This costs a little money.
 - Each workload gets its own report. Many short-lived E2E pods create many reports. They are deleted with their workload.
 - The scanner depends on the upstream vulnerability database. If upstream is down or limits our downloads, the reports get old.
-- If the operator cannot pull a private image with the pod's pull secrets, there is no report for that image. We list this as a known gap in the operations docs.
+- A private image gets no report until we add a pull secret for it. We list this as a known gap in the operations docs.
 - Until the Grafana follow-up, only people with `kubectl` access to the host can read the results.
 - Report-only means vulnerable images still run. Findings are a list, not a guard.
 
@@ -171,10 +177,11 @@ There is no deadline (SLA) for fixes. Report-only means nobody must act by a cer
 
 During implementation, make sure that these items are true:
 
-- CI renders the pinned chart with our values and validates it with `kubeconform`. CI checks that client-server mode is on, the extra scanners are off, at most 3 scans run at a time, reports live 24 hours, no `ServiceMonitor` and no admission webhook are rendered, and the pods land on the right pools.
+- CI renders the pinned chart with our values and validates it with `kubeconform`. CI checks that client-server mode is on, the extra scanners are off, at most 3 scans run at a time, reports live 24 hours, the operator has no access to Secrets outside its namespace, no `ServiceMonitor` and no admission webhook are rendered, and the pods land on the right pools.
 - After the sync, every running image on the host has a `VulnerabilityReport` and an `SbomReport`, or a failed scan that is listed as a known gap.
 - The synced pods of a developer and of an E2E vCluster get reports.
-- A private naira image from GHCR gets a report through the pod's pull secret.
+- A naira image from GHCR gets a report.
+- Only pods in the scanner's namespace can reach the Trivy server.
 - The Trivy server downloads the database only a few times a day.
 - The `infra` pool has room for the operator and the server.
 
